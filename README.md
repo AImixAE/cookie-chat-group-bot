@@ -17,9 +17,7 @@
 - 建议使用虚拟环境：
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e .
+uv sync
 ```
 
 1. 配置
@@ -27,7 +25,7 @@ pip install -e .
 - 在项目根目录创建 `.env`，并设置 `BOT_TOKEN`（运行 bot 时需要）：
 
 ```text
-BOT_TOKEN=你的_telegram_bot_token
+BOT_TOKEN=Your_telegram_bot_token
 ```
 
 1. 运行 GUI
@@ -41,23 +39,11 @@ python run.py gui
 1. 运行 CLI
 
 ```powershell
-python run.py cli leaderboard <chat_id>
-python run.py cli users
+uv run run.py cli leaderboard <chat_id>
+uv run run.py cli users
 ```
 
 数据库
 
 - 数据库存放在 `data/bot.db`（sqlite）。
 - 可直接查看或备份 `data` 目录。
-
-开发
-
-- 依赖在 `pyproject.toml` 中声明，使用 `pip install -e .` 会安装运行所需依赖。
-
-问题与修复
-
-- 已修复：GUI 在读取用户记录（`sqlite3.Row`）时的 AttributeError（某些位置使用了 `.get()` 导致崩溃）。
-
-许可证
-
-自定义（请根据需要补充）
