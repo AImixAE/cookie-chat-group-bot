@@ -12,9 +12,27 @@ def _format_name(user):
     """Format user display name from user record"""
     if not user:
         return "Unknown"
-    username = user.get("username") or ""
-    first = user.get("first_name") or ""
-    last = user.get("last_name") or ""
+
+    # sqlite3.Row doesn't implement .get, support dict-like and Row
+    def _get_field(obj, key, default=""):
+        if not obj:
+            return default
+        if isinstance(obj, dict):
+            return obj.get(key, default) or default
+        try:
+            val = obj[key]
+            return val or default
+        except Exception:
+            if hasattr(obj, "get"):
+                try:
+                    return obj.get(key, default) or default
+                except Exception:
+                    return default
+            return default
+
+    username = _get_field(user, "username")
+    first = _get_field(user, "first_name")
+    last = _get_field(user, "last_name")
     name_parts = [p for p in [first, last] if p]
     name = " ".join(name_parts) if name_parts else "NoName"
     if username:
@@ -35,10 +53,25 @@ def users():
     table = Table("user_id", "username", "name", "exp")
     for r in rows:
         display_name = _format_name(dict(r))
+
+        # r may be sqlite3.Row
+        def _get_row(k, default=""):
+            if isinstance(r, dict):
+                return r.get(k, default) or default
+            try:
+                return r[k] or default
+            except Exception:
+                if hasattr(r, "get"):
+                    try:
+                        return r.get(k, default) or default
+                    except Exception:
+                        return default
+                return default
+
         table.add_row(
             str(r["user_id"]),
             r["username"] or "",
-            r.get("first_name", "") or "",
+            _get_row("first_name", "") or "",
             str(r["total_exp"] or 0),
         )
     console.print(table)
@@ -63,18 +96,39 @@ def user(user_id):
     console.print(f"  总经验: {u['total_exp'] or 0}")
 
     # Yesterday and total stats
-    y_start = int((time.time() - 86400) // 86400 * 86400)
-    y_end = y_start + 86400
-    yesterday = db.get_user_counts(user_id, start_ts=y_start, end_ts=y_end)
+    # compute timestamps for today and yesterday
+    now_ts = int(time.time())
+    today_start = int((now_ts) // 86400 * 86400)
+    yesterday_start = today_start - 86400
+    yesterday_end = today_start
+
+    today = db.get_user_counts(user_id, start_ts=today_start, end_ts=now_ts)
+    yesterday = db.get_user_counts(
+        user_id, start_ts=yesterday_start, end_ts=yesterday_end
+    )
     total = db.get_user_counts(user_id)
 
-    console.print(f"\n[bold]昨日统计[/bold]")
-    for k, v in yesterday.items():
-        console.print(f"  {k}: {v}")
+    # Present per-message-type table with today, yesterday, cumulative and a total row
+    console.print(f"\n[bold]消息类型统计[/bold]")
+    table = Table("消息类型", "今日", "昨日", "累计")
+    msg_types = set(today.keys()) | set(yesterday.keys()) | set(total.keys())
+    msg_types.discard("total")
+    for mt in sorted(msg_types):
+        table.add_row(
+            str(mt),
+            str(today.get(mt, 0)),
+            str(yesterday.get(mt, 0)),
+            str(total.get(mt, 0)),
+        )
 
-    console.print(f"\n[bold]累计统计[/bold]")
-    for k, v in total.items():
-        console.print(f"  {k}: {v}")
+    # total row
+    table.add_row(
+        "总计",
+        str(today.get("total", 0)),
+        str(yesterday.get("total", 0)),
+        str(total.get("total", 0)),
+    )
+    console.print(table)
 
 
 @cli.command()
@@ -85,8 +139,16 @@ def user(user_id):
     type=click.Choice(["yesterday", "all"]),
     help="统计周期",
 )
-def leaderboard(chat_id, period):
+@click.option(
+    "--sort-by",
+    default="messages",
+    type=click.Choice(["messages", "exp"]),
+    help="排序方式 (messages=按消息数, exp=按当前经验)",
+)
+def leaderboard(chat_id, period, sort_by):
     """显示排行榜（带用户名）"""
+    chat_id = chat_id * -1
+
     db = DB()
     if period == "all":
         rows = db.get_leaderboard_with_names(
@@ -105,10 +167,18 @@ def leaderboard(chat_id, period):
         console.print(f"[yellow]{title}: 暂无数据[/yellow]")
         return
 
-    table = Table("排名", "用户", "消息数")
-    for i, r in enumerate(rows, 1):
+    # optionally sort by experience
+    rows_list = list(rows)
+    if sort_by == "exp":
+        rows_list.sort(key=lambda x: (x["total_exp"] or 0), reverse=True)
+    else:
+        rows_list.sort(key=lambda x: (x["cnt"] or 0), reverse=True)
+
+    table = Table("排名", "用户", "消息数", "经验")
+    for i, r in enumerate(rows_list, 1):
         name_display = _format_name(dict(r))
-        table.add_row(str(i), name_display, str(r["cnt"]))
+        exp_val = r["total_exp"] if r and "total_exp" in r.keys() else 0
+        table.add_row(str(i), name_display, str(r["cnt"]), str(exp_val))
 
     console.print(f"\n[bold]{title}[/bold]")
     console.print(table)
@@ -116,7 +186,13 @@ def leaderboard(chat_id, period):
 
 @cli.command()
 @click.argument("chat_id", type=int)
-def yesterday_report(chat_id):
+@click.option(
+    "--sort-by",
+    default="messages",
+    type=click.Choice(["messages", "exp"]),
+    help="排序方式 (messages=按消息数, exp=按当前经验)",
+)
+def yesterday_report(chat_id, sort_by):
     """打印指定 chat 的昨日统计"""
     db = DB()
     y_start = int((time.time() - 86400) // 86400 * 86400)
@@ -128,10 +204,17 @@ def yesterday_report(chat_id):
 
     console.print(f"[bold]昨日消息总数: {total}[/bold]")
     if rows:
-        table = Table("排名", "用户", "消息数")
-        for i, r in enumerate(rows, 1):
+        # show experience column and sort by messages by default
+        rows_list = list(rows)
+        if sort_by == "exp":
+            rows_list.sort(key=lambda x: (x["total_exp"] or 0), reverse=True)
+        else:
+            rows_list.sort(key=lambda x: (x["cnt"] or 0), reverse=True)
+        table = Table("排名", "用户", "消息数", "经验")
+        for i, r in enumerate(rows_list, 1):
             name_display = _format_name(dict(r))
-            table.add_row(str(i), name_display, str(r["cnt"]))
+            exp_val = r["total_exp"] if r and "total_exp" in r.keys() else 0
+            table.add_row(str(i), name_display, str(r["cnt"]), str(exp_val))
         console.print(table)
     else:
         console.print("[yellow]无活跃用户[/yellow]")
@@ -141,11 +224,21 @@ def yesterday_report(chat_id):
 def chats():
     """列出所有已记录的聊天 ID"""
     db = DB()
-    cs = db.get_known_chats()
-    if cs:
-        console.print("已知聊天 ID:")
-        for cid in cs:
-            console.print(f"  {cid}")
+    rows = db.get_chats_info()
+    if rows:
+        table = Table("chat_id", "名称", "消息数", "最近活动(UTC)")
+        for r in rows:
+            chat_id = r[0]
+            cnt = r[1] or 0
+            last_ts = r[2]
+            title = r[3] or ""
+            last_str = (
+                time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(last_ts))
+                if last_ts
+                else "-"
+            )
+            table.add_row(str(chat_id), title, str(cnt), last_str)
+        console.print(table)
     else:
         console.print("[yellow]暂无聊天记录[/yellow]")
 

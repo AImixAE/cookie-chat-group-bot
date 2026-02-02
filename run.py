@@ -3,6 +3,7 @@ import sys
 import subprocess
 import click
 from dotenv import load_dotenv
+from rich import print
 
 load_dotenv()
 
@@ -19,6 +20,7 @@ def bot():
 
     token = os.getenv("BOT_TOKEN")
     b = CatBot(token=token)
+    print("[green]开始运行 bot[/green]")
     b.app.run_polling()
 
 

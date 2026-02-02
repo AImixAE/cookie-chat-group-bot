@@ -39,6 +39,15 @@ class DB:
         """
         )
 
+        cur.execute(
+            """
+        CREATE TABLE IF NOT EXISTS chats (
+            chat_id INTEGER PRIMARY KEY,
+            title TEXT
+        )
+        """
+        )
+
         self.conn.commit()
 
     def close(self):
@@ -171,6 +180,58 @@ class DB:
         cur.execute("SELECT DISTINCT chat_id FROM messages")
         return [r[0] for r in cur.fetchall()]
 
+    def get_chats_info(self):
+        """Return list of rows: (chat_id, message_count, last_ts, title)"""
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+        SELECT m.chat_id, COUNT(*) as cnt, MAX(m.ts) as last_ts, c.title
+        FROM messages m
+        LEFT JOIN chats c ON m.chat_id = c.chat_id
+        GROUP BY m.chat_id
+        """
+        )
+        return cur.fetchall()
+
+    def upsert_chat(self, chat_id: int, title: str | None):
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+        INSERT INTO chats(chat_id, title) VALUES(?,?)
+        ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title
+        """,
+            (chat_id, title),
+        )
+        self.conn.commit()
+
+    def clear_database(self):
+        """Clear the database file and recreate schema. Use with confirmation."""
+        import time
+
+        # Close the current connection
+        try:
+            if self.conn:
+                self.conn.close()
+            # Add a small delay to ensure file is released on Windows
+            time.sleep(0.1)
+        except Exception as e:
+            print(f"Failed to close connection: {e}")
+
+        # Delete the database file
+        if self.db_path.exists():
+            try:
+                self.db_path.unlink()
+                print(f"Database file deleted: {self.db_path}")
+            except Exception as e:
+                print(f"Failed to delete database file: {e}")
+                raise RuntimeError(f"无法删除数据库文件: {e}")
+
+        # Recreate connection and schema
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self._init()
+        print("Database recreated with new schema")
+
     def get_user_by_id(self, user_id: int):
         cur = self.conn.cursor()
         cur.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
@@ -189,7 +250,7 @@ class DB:
         limit: int = 10,
     ):
         q = """
-        SELECT m.user_id, COUNT(*) as cnt, u.username, u.first_name, u.last_name
+        SELECT m.user_id, COUNT(*) as cnt, u.username, u.first_name, u.last_name, u.total_exp
         FROM messages m
         LEFT JOIN users u ON m.user_id = u.user_id
         WHERE m.chat_id = ?

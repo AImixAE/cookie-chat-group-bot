@@ -16,6 +16,19 @@ from src.config_loader import Config
 
 load_dotenv()
 
+import logging
+
+# logger setup
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=LOG_LEVEL, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+logger = logging.getLogger("cookie_chat_bot")
+# suppress HTTP/urllib3 logs
+logging.getLogger("urllib3").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("telegram").setLevel(logging.WARNING)
+
 
 def _midnight_range_for_yesterday():
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -52,6 +65,7 @@ class CatBot:
         self.app.job_queue.run_daily(
             self.daily_job, time=dtime(hour=0, minute=0, second=5)
         )
+        logger.info("CatBot initialized and handlers registered")
 
     async def start(self):
         await self.app.initialize()
@@ -82,8 +96,33 @@ class CatBot:
         msg_type = self._msg_type(m)
         ts = int(m.date.timestamp())
 
+        logger.debug(
+            "Received message: user=%s chat=%s type=%s ts=%s",
+            getattr(user, "id", None),
+            getattr(chat, "id", None),
+            msg_type,
+            ts,
+        )
+
         # ensure user record
-        self.db.upsert_user(user.id, user.username, user.first_name, user.last_name)
+        try:
+            self.db.upsert_user(user.id, user.username, user.first_name, user.last_name)
+            logger.debug("Upserted user %s (%s)", user.id, user.username)
+        except Exception:
+            logger.exception("Failed to upsert user %s", getattr(user, "id", None))
+
+        # ensure chat record (store title/name when available)
+        try:
+            chat_title = (
+                getattr(chat, "title", None) or getattr(chat, "name", None) or None
+            )
+            if chat_title:
+                self.db.upsert_chat(chat.id, chat_title)
+                logger.debug(
+                    "Upserted chat %s title=%s", getattr(chat, "id", None), chat_title
+                )
+        except Exception:
+            logger.exception("Failed to upsert chat %s", getattr(chat, "id", None))
 
         # compute points and daily cap
         points_map = self.cfg.get("experience", "points", default={}) or {}
@@ -108,9 +147,22 @@ class CatBot:
             to_add = min(point, allowed)
 
         # record message and add exp
-        self.db.record_message(user.id, chat.id, msg_type, ts)
+        try:
+            self.db.record_message(user.id, chat.id, msg_type, ts)
+            logger.debug("Recorded message for user %s in chat %s", user.id, chat.id)
+        except Exception:
+            logger.exception(
+                "Failed to record message for user %s", getattr(user, "id", None)
+            )
+
         if to_add > 0:
-            self.db.add_exp(user.id, to_add)
+            try:
+                self.db.add_exp(user.id, to_add)
+                logger.info("Added %s exp to user %s", to_add, user.id)
+            except Exception:
+                logger.exception(
+                    "Failed to add exp for user %s", getattr(user, "id", None)
+                )
 
         # optional playful reply (喵喵语) with low probability
         if random.random() < 0.02:
@@ -118,18 +170,21 @@ class CatBot:
                 self.cfg.get("phrases", "meows", default=["喵~", "喵喵～", "喵呜~"])
             )
             await m.reply_text(phrase)
+            logger.debug(
+                "Replied with playful phrase to user %s", getattr(user, "id", None)
+            )
 
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理 /start 命令"""
         user = update.effective_user
+        logger.info("Command /start requested by user %s", getattr(user, "id", None))
         activity_name = self.cfg.get("activity", "name", default="喵喵成长日记")
         activity_desc = self.cfg.get("activity", "description", default="")
 
         msg = f"""🎉 <b>欢迎来到 {activity_name}</b>
+<b><i>{activity_desc}</i></b>
 
 👋 你好，{user.first_name}！
-
-{activity_desc}
 
 📝 <b>快速开始：</b>
 • 在群组中发送消息，赚取经验值
@@ -143,6 +198,8 @@ class CatBot:
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理 /help 命令"""
+        user = update.effective_user
+        logger.info("Command /help requested by user %s", getattr(user, "id", None))
         msg = """🐱 <b>喵喵成长日记 - 命令帮助</b>
 
 <b>📊 个人信息</b>
@@ -179,6 +236,8 @@ class CatBot:
 
     async def cmd_ping(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理 /ping 命令 - 测试连接"""
+        user = update.effective_user
+        logger.info("Command /ping requested by user %s", getattr(user, "id", None))
         msg = f"""🏓 <b>Pong!</b>
 
 ✅ 机器人在线，状态正常
@@ -191,6 +250,7 @@ class CatBot:
     async def cmd_myinfo(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = update.effective_user
         chat = update.effective_chat
+        logger.info("Command /myinfo requested by user %s", getattr(user, "id", None))
         if not user:
             return
         # yesterday and total
@@ -249,6 +309,12 @@ ID: <code>{user.id}</code>
     async def cmd_leaderboard(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         args = context.args or []
         mode = args[0] if args else "daily"
+        user = update.effective_user
+        logger.info(
+            "Command /leaderboard requested by user %s (mode=%s)",
+            getattr(user, "id", None),
+            mode,
+        )
         chat = update.effective_chat
         if mode == "all":
             rows = self.db.get_leaderboard_with_names(
@@ -294,6 +360,10 @@ ID: <code>{user.id}</code>
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ):
         # manual trigger: report yesterday stats for this chat
+        user = update.effective_user
+        logger.info(
+            "Command /yesterday_report requested by user %s", getattr(user, "id", None)
+        )
         chat = update.effective_chat
         y_start, y_end = _midnight_range_for_yesterday()
         total = self.db.get_total_messages(start_ts=y_start, end_ts=y_end)
@@ -384,5 +454,7 @@ ID: <code>{user.id}</code>
 
             try:
                 await context.bot.send_message(cid, txt, parse_mode="HTML")
+                logger.info("Sent daily report to chat %s", cid)
             except Exception:
+                logger.exception("Failed to send daily report to chat %s", cid)
                 continue

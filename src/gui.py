@@ -31,13 +31,34 @@ from src.db import DB
 from src.config_loader import Config
 
 
+def _get_field(obj, key, default=""):
+    """Safely get field from dict-like or sqlite3.Row objects."""
+    if not obj:
+        return default
+    # dict-like
+    if isinstance(obj, dict):
+        return obj.get(key, default) or default
+    # try index access (sqlite3.Row supports this)
+    try:
+        val = obj[key]
+        return val or default
+    except Exception:
+        # fallback to .get if available
+        if hasattr(obj, "get"):
+            try:
+                return obj.get(key, default) or default
+            except Exception:
+                return default
+        return default
+
+
 def _format_name(user):
     """Format user display name from user record"""
     if not user:
         return "Unknown"
-    username = user.get("username") or ""
-    first = user.get("first_name") or ""
-    last = user.get("last_name") or ""
+    username = _get_field(user, "username", "")
+    first = _get_field(user, "first_name", "")
+    last = _get_field(user, "last_name", "")
     name_parts = [p for p in [first, last] if p]
     name = " ".join(name_parts) if name_parts else "NoName"
     if username:
@@ -251,8 +272,8 @@ class BotGUI(QMainWindow):
         stats_layout = QVBoxLayout()
 
         self.stats_table = QTableWidget()
-        self.stats_table.setColumnCount(3)
-        self.stats_table.setHorizontalHeaderLabels(["消息类型", "昨日", "累计"])
+        self.stats_table.setColumnCount(4)
+        self.stats_table.setHorizontalHeaderLabels(["消息类型", "今日", "昨日", "累计"])
         self.stats_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         stats_layout.addWidget(self.stats_table)
         stats_group.setLayout(stats_layout)
@@ -342,6 +363,24 @@ class BotGUI(QMainWindow):
         self.db_info_label = QLabel("")
         info_layout.addWidget(self.db_info_label)
         info_layout.addWidget(refresh_info_btn)
+
+        # 群组列表
+        chats_btn_layout = QHBoxLayout()
+        list_chats_btn = QPushButton("列出群组")
+        list_chats_btn.clicked.connect(self.refresh_chats_list)
+        clear_db_btn = QPushButton("清空数据库")
+        clear_db_btn.clicked.connect(self.clear_database_ui)
+        chats_btn_layout.addWidget(list_chats_btn)
+        chats_btn_layout.addWidget(clear_db_btn)
+        info_layout.addLayout(chats_btn_layout)
+
+        self.chats_table = QTableWidget()
+        self.chats_table.setColumnCount(4)
+        self.chats_table.setHorizontalHeaderLabels(
+            ["chat_id", "名称", "消息数", "最近活动(UTC)"]
+        )
+        self.chats_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        info_layout.addWidget(self.chats_table)
 
         info_group.setLayout(info_layout)
         layout.addWidget(info_group)
@@ -517,19 +556,29 @@ class BotGUI(QMainWindow):
         self.current_detail_user = user
 
         # 获取统计
-        now = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-        y_start = int((now - timedelta(days=1)).timestamp())
-        y_end = int(now.timestamp())
+        now_midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        today_start = int(now_midnight.timestamp())
+        today_end = int(time.time())
 
+        yesterday_start = int((now_midnight - timedelta(days=1)).timestamp())
+        yesterday_end = int(now_midnight.timestamp())
+
+        today_stats = self.db.get_user_counts(
+            user_id, start_ts=today_start, end_ts=today_end
+        )
         yesterday_stats = self.db.get_user_counts(
-            user_id, start_ts=y_start, end_ts=y_end
+            user_id, start_ts=yesterday_start, end_ts=yesterday_end
         )
         total_stats = self.db.get_user_counts(user_id)
 
         # 填充表
         self.stats_table.setRowCount(0)
 
-        msg_types = set(yesterday_stats.keys()) | set(total_stats.keys())
+        msg_types = (
+            set(today_stats.keys())
+            | set(yesterday_stats.keys())
+            | set(total_stats.keys())
+        )
         msg_types.discard("total")
 
         for msg_type in sorted(msg_types):
@@ -538,10 +587,13 @@ class BotGUI(QMainWindow):
 
             self.stats_table.setItem(row, 0, QTableWidgetItem(msg_type))
             self.stats_table.setItem(
-                row, 1, QTableWidgetItem(str(yesterday_stats.get(msg_type, 0)))
+                row, 1, QTableWidgetItem(str(today_stats.get(msg_type, 0)))
             )
             self.stats_table.setItem(
-                row, 2, QTableWidgetItem(str(total_stats.get(msg_type, 0)))
+                row, 2, QTableWidgetItem(str(yesterday_stats.get(msg_type, 0)))
+            )
+            self.stats_table.setItem(
+                row, 3, QTableWidgetItem(str(total_stats.get(msg_type, 0)))
             )
 
         # 总计行
@@ -549,10 +601,13 @@ class BotGUI(QMainWindow):
         self.stats_table.insertRow(row)
         self.stats_table.setItem(row, 0, QTableWidgetItem("总计"))
         self.stats_table.setItem(
-            row, 1, QTableWidgetItem(str(yesterday_stats.get("total", 0)))
+            row, 1, QTableWidgetItem(str(today_stats.get("total", 0)))
         )
         self.stats_table.setItem(
-            row, 2, QTableWidgetItem(str(total_stats.get("total", 0)))
+            row, 2, QTableWidgetItem(str(yesterday_stats.get("total", 0)))
+        )
+        self.stats_table.setItem(
+            row, 3, QTableWidgetItem(str(total_stats.get("total", 0)))
         )
 
         # 显示用户信息
@@ -566,7 +621,7 @@ class BotGUI(QMainWindow):
             QMessageBox.warning(self, "错误", "请先查询用户")
             return
 
-        current_exp = self.current_detail_user.get("total_exp", 0) or 0
+        current_exp = _get_field(self.current_detail_user, "total_exp", 0) or 0
         self.edit_user_exp(self.current_detail_user_id, current_exp)
         # 刷新统计显示
         self.show_user_detail()
@@ -591,7 +646,7 @@ class BotGUI(QMainWindow):
 
         op = self.quick_edit_op.currentText()
         value = self.quick_edit_value.value()
-        current_exp = user.get("total_exp", 0) or 0
+        current_exp = _get_field(user, "total_exp", 0) or 0
 
         if op == "增加":
             new_exp = current_exp + value
@@ -690,6 +745,51 @@ class BotGUI(QMainWindow):
             f"数据库大小: {db_size:.2f} MB"
         )
         self.db_info_label.setText(info_text)
+
+    def refresh_chats_list(self):
+        """Refresh the chats list shown in advanced tab."""
+        self.chats_table.setRowCount(0)
+        rows = self.db.get_chats_info()
+        if not rows:
+            self.chats_table.setRowCount(0)
+            return
+        for r in rows:
+            cid = r[0]
+            cnt = r[1] or 0
+            last_ts = r[2]
+            last_str = (
+                datetime.utcfromtimestamp(last_ts).strftime("%Y-%m-%d %H:%M:%S")
+                if last_ts
+                else "-"
+            )
+            row = self.chats_table.rowCount()
+            self.chats_table.insertRow(row)
+            title = r[3] or ""
+            self.chats_table.setItem(row, 0, QTableWidgetItem(str(cid)))
+            self.chats_table.setItem(row, 1, QTableWidgetItem(title))
+            self.chats_table.setItem(row, 2, QTableWidgetItem(str(cnt)))
+            self.chats_table.setItem(row, 3, QTableWidgetItem(f"{last_str} UTC"))
+
+    def clear_database_ui(self):
+        """Ask user and clear the entire database."""
+        reply = QMessageBox.question(
+            self,
+            "清空数据库",
+            "确定要清空数据库并删除所有数据吗？此操作不可撤销。",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            try:
+                self.db.clear_database()
+            except Exception as e:
+                QMessageBox.critical(self, "错误", f"清空数据库失败: {e}")
+                return
+            # recreate local DB handle and refresh UI
+            self.db = DB()
+            self.refresh_db_info()
+            self.refresh_users_table()
+            self.refresh_chats_list()
+            QMessageBox.information(self, "成功", "数据库已清空并重建。")
 
     def refresh_current_tab(self):
         """刷新当前标签页"""
